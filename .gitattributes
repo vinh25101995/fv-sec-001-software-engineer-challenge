@@ -1,0 +1,4 @@
+# Shell scripts must keep LF line endings to run on macOS and Linux, even when checked out on Windows.
+*.sh text eol=lf
+# The committed reports must stay byte-identical to the program's output, which uses LF.
+results/*.csv text eol=lf

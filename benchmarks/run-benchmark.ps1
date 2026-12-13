@@ -27,7 +27,15 @@ $ramGb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemor
 $inputBytes = (Get-Item $InputFile).Length
 "Date: $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
 # The numbers describe this commit only; "-dirty" means uncommitted changes were measured.
-"Commit: $((& git describe --always --dirty 2>$null))"
+# Changes under benchmarks\, such as this log being written, are not counted.
+$commit = (& git rev-parse --short HEAD 2>$null)
+if (-not $commit) {
+    $commit = "unknown"
+} else {
+    & git diff --quiet HEAD -- . ':(exclude)benchmarks'
+    if ($LASTEXITCODE -ne 0) { $commit += "-dirty" }
+}
+"Commit: $commit"
 "Machine: $($cpu.Name.Trim()), $($cpu.NumberOfLogicalProcessors) logical CPUs, $ramGb GB RAM"
 "Java: $((& $Java -version 2>&1 | Select-Object -First 1))"
 "Input: $InputFile ($inputBytes bytes)"
