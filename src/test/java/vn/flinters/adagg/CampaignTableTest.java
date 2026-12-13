@@ -1,13 +1,18 @@
 package vn.flinters.adagg;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import org.junit.jupiter.api.Test;
 
 class CampaignTableTest {
@@ -60,18 +65,87 @@ class CampaignTableTest {
             byte[] key = bytes("CMP" + i);
             assertSame(inserted.get(i), table.get(key, 0, key.length, i % 5), "CMP" + i);
         }
-        Map<String, CampaignStats> map = table.toMap();
-        assertEquals(200, map.size());
-        assertSame(inserted.get(123), map.get("CMP123"));
+        assertEquals(200, table.size());
+        assertEquals(200, TestData.sorted(table.totals()).size());
     }
 
     @Test
-    void toMapDecodesUtf8Keys() {
+    void totalsDecodeUtf8KeysAndCanBeIteratedTwice() {
         CampaignTable table = new CampaignTable();
         byte[] key = bytes("CMPé01");
+        table.insert(key, 0, key.length, 9).add(10, 2, 3_000_000, 1);
 
-        CampaignStats stats = table.insert(key, 0, key.length, 9);
+        List<CampaignTotals> expected = List.of(new CampaignTotals("CMPé01", 10, 2, 3_000_000, 1));
+        assertEquals(expected, TestData.sorted(table.totals()));
+        assertEquals(expected, TestData.sorted(table.totals()));
+    }
 
-        assertEquals(Map.of("CMPé01", stats), table.toMap());
+    @Test
+    void emptyTableHasNoTotals() {
+        Iterator<CampaignTotals> totals = new CampaignTable().totals().iterator();
+
+        assertFalse(totals.hasNext());
+        assertThrows(NoSuchElementException.class, totals::next);
+    }
+
+    @Test
+    void mergeAddsToExistingEntriesAndAdoptsNewOnes() {
+        CampaignTable table = new CampaignTable();
+        table.insert(bytes("A"), 0, 1, 5).add(1, 1, 1, 1);
+        CampaignStats incomingA = new CampaignStats();
+        incomingA.add(10, 10, 10, 10);
+        CampaignStats incomingB = new CampaignStats();
+        incomingB.add(2, 2, 2, 2);
+        byte[] b = bytes("B");
+
+        table.merge(bytes("A"), 5, incomingA);
+        table.merge(b, 5, incomingB);
+
+        assertEquals(2, table.size());
+        assertSame(incomingB, table.get(b, 0, 1, 5), "a new key takes over the stats without copying");
+        assertEquals(List.of(new CampaignTotals("A", 11, 11, 11, 11), new CampaignTotals("B", 2, 2, 2, 2)),
+                TestData.sorted(table.totals()));
+    }
+
+    @Test
+    void mergeThrowsOnOverflow() {
+        CampaignTable table = new CampaignTable();
+        table.insert(bytes("A"), 0, 1, 5).add(Long.MAX_VALUE, 0, 0, 0);
+        CampaignStats incoming = new CampaignStats();
+        incoming.add(1, 0, 0, 0);
+
+        assertThrows(ArithmeticException.class, () -> table.merge(bytes("A"), 5, incoming));
+    }
+
+    @Test
+    void forEachEntryVisitsEveryEntryWithItsHash() {
+        CampaignTable table = new CampaignTable();
+        for (int i = 0; i < 100; i++) {
+            byte[] key = bytes("K" + i);
+            table.insert(key, 0, key.length, i * 31);
+        }
+        Map<String, Integer> visited = new HashMap<>();
+
+        table.forEachEntry((key, hash, stats) -> visited.put(new String(key, StandardCharsets.UTF_8), hash));
+
+        assertEquals(100, visited.size());
+        assertEquals(31 * 42, visited.get("K42"));
+    }
+
+    @Test
+    void clearEmptiesTheTableAndKeepsItUsable() {
+        CampaignTable table = new CampaignTable();
+        for (int i = 0; i < 100; i++) {
+            byte[] key = bytes("K" + i);
+            table.insert(key, 0, key.length, i);
+        }
+
+        table.clear();
+
+        assertEquals(0, table.size());
+        assertFalse(table.totals().iterator().hasNext());
+        assertNull(table.get(bytes("K1"), 0, 2, 1));
+        table.insert(bytes("K1"), 0, 2, 1);
+        assertEquals(1, table.size());
     }
 }

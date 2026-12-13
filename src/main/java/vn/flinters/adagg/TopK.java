@@ -12,7 +12,7 @@ import java.util.PriorityQueue;
  *
  * @param <T> element type
  */
-public final class TopK<T> {
+final class TopK<T> {
 
     private final int k;
     private final Comparator<? super T> bestFirst;
@@ -22,7 +22,7 @@ public final class TopK<T> {
      * @param k         number of elements to keep, at least 1
      * @param bestFirst ordering in which "smaller" means ranked higher
      */
-    public TopK(int k, Comparator<? super T> bestFirst) {
+    TopK(int k, Comparator<? super T> bestFirst) {
         if (k < 1) {
             throw new IllegalArgumentException("k must be >= 1, was " + k);
         }
@@ -31,7 +31,7 @@ public final class TopK<T> {
         this.heap = new PriorityQueue<>(k, Collections.reverseOrder(bestFirst));
     }
 
-    public void offer(T candidate) {
+    void offer(T candidate) {
         if (heap.size() < k) {
             heap.add(candidate);
         } else if (bestFirst.compare(candidate, heap.peek()) < 0) {
@@ -41,7 +41,7 @@ public final class TopK<T> {
     }
 
     /** Returns the retained elements, best first. Does not modify this instance. */
-    public List<T> toSortedList() {
+    List<T> toSortedList() {
         List<T> result = new ArrayList<>(heap);
         result.sort(bestFirst);
         return result;

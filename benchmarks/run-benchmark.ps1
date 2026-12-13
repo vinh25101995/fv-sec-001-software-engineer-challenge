@@ -26,6 +26,8 @@ $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
 $ramGb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
 $inputBytes = (Get-Item $InputFile).Length
 "Date: $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
+# The numbers describe this commit only; "-dirty" means uncommitted changes were measured.
+"Commit: $((& git describe --always --dirty 2>$null))"
 "Machine: $($cpu.Name.Trim()), $($cpu.NumberOfLogicalProcessors) logical CPUs, $ramGb GB RAM"
 "Java: $((& $Java -version 2>&1 | Select-Object -First 1))"
 "Input: $InputFile ($inputBytes bytes)"

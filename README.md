@@ -2,9 +2,11 @@
 
 A command-line program that streams the ~1 GB `ad_data.csv` and writes the 10 campaigns with the highest CTR and the 10 with the lowest CPA. Written for the FV-SEC001 challenge; the original brief is in [CHALLENGE.md](CHALLENGE.md).
 
-- Processes **26.8 M rows (1.04 GB) in about 0.65–0.70 s** on 12 threads, or 2.4 s on one thread. The OS peak working set is about **51–53 MB**, roughly 32 MB of which is the bare JVM. The live heap is only a few MB, so it runs with `-Xmx16m -XX:+UseSerialGC`.
+- On the development machine (see [Performance](#performance)) it processes **26.8 M rows (1.04 GB) in about 0.65 s** on 12 threads, or 2.4 s on one thread. The OS peak working set is about **51–53 MB**, roughly 32 MB of which is the bare JVM. The live heap is only a few MB, so it runs with `-Xmx16m -XX:+UseSerialGC`.
+- Memory grows with the number of distinct campaigns, never with the number of rows, and holds each campaign once: a million campaigns fit in a 256 MB heap.
+- Reads a plain CSV in parallel; also reads a gzip-compressed CSV or standard input, sequentially.
 - Results are **exact**: spend is summed as integer micro-USD, and rankings compare exact ratios.
-- **Fails fast** on malformed input, giving the byte offset and reason, and writes no partial output. Both reports go to temporary files first and are renamed into place only after both writes succeed.
+- **Fails fast** on malformed input, giving the byte offset and reason of the first bad row in the file, and writes no partial output. Both reports go to temporary files first and are renamed into place only after both writes succeed.
 
 Every input and output assumption, and the design rationale, is in **[SOLUTION.md](SOLUTION.md)**.
 
@@ -29,7 +31,10 @@ mvn package               # compiles, runs all tests, builds target/ad-aggregato
 mvn test                  # tests only
 mvn test -Dtest=RankingsTest                        # one test class
 mvn test -Dtest=AdAggregatorTest#aggregatesReadmeExample   # one test method
+mvn test -Dtest=PerformanceTest -Dperf=true                # opt-in throughput check (see below)
 ```
+
+`PerformanceTest` is skipped unless `-Dperf=true` is given, because timing depends on the machine. It generates 5 M rows, runs the program three times in a fresh JVM on one thread, and fails if the best run is slower than `-Dperf.maxNanosPerRow` (default 170 ns per row, about 1.5× the development machine's 113 ns). On another machine, set the limit from a run of a known-good commit. It exists because a change that makes the parser twice as slow still passes every functional test.
 
 ## Run
 
@@ -44,9 +49,16 @@ The two JVM options are recommended but optional. They are JVM options rather th
 
 | Option | Required | Description |
 |--------|----------|-------------|
-| `--input <file>` | yes | CSV to aggregate |
+| `--input <file>` | yes | CSV to aggregate. A gzip-compressed file is recognized by its content, whatever its name. `-` reads standard input. |
 | `--output <dir>` | yes | Directory for `top10_ctr.csv` and `top10_cpa.csv`. Created if missing. |
-| `--threads <n>` | no | Number of worker threads, 1 to 64. Defaults to the number of available processors, capped at 64. |
+| `--threads <n>` | no | Number of worker threads, 1 to 64. Defaults to the number of available processors, capped at 64. Gzip files and standard input are always read by one thread. |
+
+A plain file is split into byte ranges that are read in parallel. A gzip file or a pipe can't be split, so it is read sequentially; for the 1 GB file that takes about 5.8 s from `ad_data.csv.gz` and 2.9 s from plain standard input, with the same results:
+
+```bash
+java -Xmx16m -XX:+UseSerialGC -jar target/ad-aggregator.jar --input ad_data.csv.gz --output results/
+some-producer | java -Xmx16m -XX:+UseSerialGC -jar target/ad-aggregator.jar --input - --output results/
+```
 
 Example output:
 
@@ -64,7 +76,8 @@ Exit codes:
 | `0` | Success |
 | `1` | Bad arguments, or the input file is missing |
 | `2` | I/O error |
-| `3` | Malformed input. Nothing is written. |
+| `3` | Malformed input, or a campaign total that overflows. Nothing is written. |
+| `4` | Internal failure: a bug, or a resource limit such as `OutOfMemoryError`. The stack trace goes to stderr. Nothing is written. |
 
 ### Docker
 
@@ -99,7 +112,7 @@ Both files were checked against an independent `awk` aggregation of the full CSV
 
 ## Performance
 
-Measured on an AMD Ryzen 5 PRO 4650G (6 cores, 12 threads), 15.4 GB RAM, Windows 10, Amazon Corretto 21.0.5, with a warm file cache. The full log is in [`benchmarks/benchmark.log`](benchmarks/benchmark.log). To reproduce, run `benchmarks/run-benchmark.ps1`.
+These numbers belong to one machine and one commit: an AMD Ryzen 5 PRO 4650G (6 cores, 12 threads), 15.4 GB RAM, Windows 10, Amazon Corretto 21.0.5, with a warm file cache. They will differ elsewhere and may go stale as the code changes. The full log, [`benchmarks/benchmark.log`](benchmarks/benchmark.log), starts with the commit and date it measured. To measure your own machine, run `benchmarks/run-benchmark.ps1`; to check for a regression, use `PerformanceTest` (see [Build and test](#build-and-test)).
 
 | Scenario | Processing time | Process wall time | OS peak working set | Peak private (committed) | Peak JVM heap |
 |----------|-----------------|-------------------|---------------------|--------------------------|---------------|
@@ -121,9 +134,16 @@ Measured on an AMD Ryzen 5 PRO 4650G (6 cores, 12 threads), 15.4 GB RAM, Windows
 | Java heap: capped at 16 MB, ~5 MB used | ≤ 16 MB |
 | Read buffers: 128 KiB per thread, plus the same again in native memory for NIO's temporary direct buffer | ~3 MB with 12 threads |
 | Serial GC bookkeeping | ~0.1 MB |
-| Application data: 50 accumulators per thread | < 0.1 MB |
+| Application data: 50 campaigns in one shared table, plus each worker's small private table | < 0.1 MB |
 
-Memory use does not grow with input size. The numbers above come from two rounds of profiling:
+Memory use does not grow with the number of rows. It grows with the number of distinct campaigns, about 190 bytes each at peak. A synthetic file with 5 M rows and 993,317 campaigns:
+
+| Version | Smallest heap that works | Peak heap | Time (12 threads) |
+|---|---|---|---|
+| Before: a full table per worker, copied to a map and a sorted list | `-Xmx1g` (`OutOfMemoryError` at 256 MB) | 957 MB | 7.1 s |
+| Now: one shared table, workers drain small private tables into it, ranking reads it lazily | `-Xmx128m` (slow; 2.1 s at `-Xmx256m`) | 192 MB | 2.1–2.2 s |
+
+The numbers in the table at the top of this section come from two rounds of profiling:
 
 | Change | Peak working set | 12 threads | 1 thread |
 |---|---|---|---|
@@ -136,14 +156,16 @@ Memory use does not grow with input size. The numbers above come from two rounds
 
 ## How it works
 
-1. **Validate the header**, then **split** the data into one byte range per thread, with each boundary moved to just after a newline.
-2. **Parse in parallel**: each worker reads its range with positional `FileChannel` reads into a reusable 128 KiB buffer.
+1. **Validate the header**, then **split** the data into one byte range per thread, with each boundary moved to just after a newline. (A gzip file or standard input is not split: one thread reads it to the end through the same parser.)
+2. **Parse in parallel**: each worker opens its own `FileChannel` and reads its range into a reusable 128 KiB buffer.
    - `RowParser` scans each line once, finding the newline and comma positions together, then validates and converts each field in a single loop.
    - It works directly on bytes, with no per-row `String` or object allocation.
-   - It accumulates into a byte-keyed hash table of `long` totals.
-3. **Merge** the per-worker totals. This is exact integer addition, so the result is the same for any thread count.
-4. **Rank** with a bounded heap (`TopK`, a `PriorityQueue` capped at 10, O(n log k)). It compares exact ratios by cross-multiplication, and ties go by `campaign_id`.
+   - It accumulates into a small private byte-keyed hash table of `long` totals.
+3. **Merge** as it goes: a worker drains its private table into one shared table, split into 64 independently locked stripes, when the private table holds 4,096 campaigns and at the end of its range. This is exact integer addition, so the result is the same for any thread count.
+4. **Rank** with a bounded heap (`TopK`, a `PriorityQueue` capped at 10, O(n log k)), reading the shared table without copying or sorting it. It compares exact ratios by cross-multiplication, and ties go by `campaign_id`.
 5. **Write** the CSVs, rounding HALF_UP: spend and CPA to 2 decimals, CTR to 4.
+
+If a chunk hits a malformed row, later chunks are cancelled and earlier ones finish, so the error reported is always the first one in the file.
 
 Notable decisions, explained in [SOLUTION.md](SOLUTION.md):
 - spend held at 6-decimal precision (micro-USD);
@@ -156,15 +178,18 @@ Notable decisions, explained in [SOLUTION.md](SOLUTION.md):
 ```
 src/main/java/vn/flinters/adagg/
   Main, CliOptions            CLI entry point and argument parsing
-  AdAggregator                header check, chunking, thread pool, merge
+  OutputReport                the reports: file names, selection, top-N
+  Column                      the input columns: header and field positions
+  AdAggregator                header check, gzip/stdin detection, chunking, thread pool, first-error reporting
   ChunkSplitter               newline-aligned byte ranges
-  ChunkAggregator             buffered read loop for one chunk
+  ChunkAggregator             buffered read loop for one chunk or stream
   RowParser                   single-pass byte-level row parser and validator
   CampaignTable, CampaignStats  allocation-free accumulation
+  SharedCampaignTable         the one merged table, lock-striped
   CampaignTotals, AggregationResult  results
   TopK, Rankings              bounded-heap top-k, CTR and CPA ordering
   CsvReportWriter             output formatting
-src/test/java/...             204 JUnit tests: parsing, malformed rows, dates, numeric limits, UTF-8 ids, hash collisions, per-row allocation, chunk boundaries, randomized comparisons with reference implementations, rankings, heap, report writing, CLI
+src/test/java/...             227 JUnit tests: parsing, malformed rows, first-error determinism, dates, numeric limits, UTF-8 ids, hash collisions, per-row allocation, chunk boundaries, stream and gzip input, randomized comparisons with reference implementations, rankings, heap, report writing, CLI and exit codes; plus the opt-in PerformanceTest
 ```
 
 ## AI assistance

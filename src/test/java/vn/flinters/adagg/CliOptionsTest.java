@@ -1,7 +1,9 @@
 package vn.flinters.adagg;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
@@ -13,6 +15,12 @@ class CliOptionsTest {
         CliOptions options = CliOptions.parse(new String[] {"--input", "in.csv", "--output", "out", "--threads", "3"});
 
         assertEquals(new CliOptions(Path.of("in.csv"), Path.of("out"), 3), options);
+    }
+
+    @Test
+    void dashMeansStandardInput() {
+        assertTrue(CliOptions.parse(new String[] {"--input", "-", "--output", "out"}).inputIsStdin());
+        assertFalse(CliOptions.parse(new String[] {"--input", "in.csv", "--output", "out"}).inputIsStdin());
     }
 
     @Test

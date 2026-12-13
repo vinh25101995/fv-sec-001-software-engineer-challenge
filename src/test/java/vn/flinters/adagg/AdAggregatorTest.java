@@ -1,12 +1,18 @@
 package vn.flinters.adagg;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static vn.flinters.adagg.TestData.HEADER;
+import static vn.flinters.adagg.TestData.snapshot;
+import static vn.flinters.adagg.TestData.sorted;
 import static vn.flinters.adagg.TestData.totals;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -19,10 +25,12 @@ import java.util.Map;
 import java.util.Random;
 import java.util.SplittableRandom;
 import java.util.TreeMap;
+import java.util.zip.GZIPOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class AdAggregatorTest {
@@ -38,7 +46,7 @@ class AdAggregatorTest {
         assertEquals(List.of(
                 totals("CMP001", 26_000, 640, 93_700_000, 27),
                 totals("CMP002", 16_500, 270, 59_000_000, 9),
-                totals("CMP003", 5_000, 60, 15_000_000, 3)), result.campaigns());
+                totals("CMP003", 5_000, 60, 15_000_000, 3)), sorted(result));
     }
 
     @ParameterizedTest
@@ -46,7 +54,7 @@ class AdAggregatorTest {
     void parsesSpendExactlyUpToSixDecimals(String spend, long expectedMicros) throws IOException {
         AggregationResult result = aggregate(HEADER + "\nCMP001,2025-01-01,10,1," + spend + ",1\n", 1);
 
-        assertEquals(expectedMicros, result.campaigns().getFirst().spendMicros());
+        assertEquals(expectedMicros, sorted(result).getFirst().spendMicros());
     }
 
     @Test
@@ -55,7 +63,7 @@ class AdAggregatorTest {
 
         AggregationResult result = aggregate(csv, 1);
 
-        assertEquals(List.of(totals("CMP001", 200, 10, 3_000_000, 1)), result.campaigns());
+        assertEquals(List.of(totals("CMP001", 200, 10, 3_000_000, 1)), sorted(result));
     }
 
     @Test
@@ -79,16 +87,20 @@ class AdAggregatorTest {
         AggregationResult result = aggregate(csv, 1);
 
         assertEquals(List.of(totals("CMP001", 100, 5, 2_000_000, 0), totals("CMP002", 0, 0, 0, 0)),
-                result.campaigns());
+                sorted(result));
+    }
+
+    static List<String> headerOnlyFiles() {
+        return List.of(HEADER, HEADER + "\n", HEADER + "\r\n");
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {HEADER, HEADER + "\n", HEADER + "\r\n"})
+    @MethodSource("headerOnlyFiles")
     void headerOnlyFileYieldsNoCampaigns(String csv) throws IOException {
         AggregationResult result = aggregate(csv, 4);
 
         assertEquals(0, result.rowCount());
-        assertTrue(result.campaigns().isEmpty());
+        assertEquals(0, result.campaignCount());
     }
 
     @Test
@@ -153,7 +165,7 @@ class AdAggregatorTest {
 
         assertEquals(List.of(
                 totals("CMPé01", 200, 10, 2_000_000, 2),
-                totals("キャンペーン", 10, 1, 2_000_000, 1)), result.campaigns());
+                totals("キャンペーン", 10, 1, 2_000_000, 1)), sorted(result));
     }
 
     @Test
@@ -183,6 +195,7 @@ class AdAggregatorTest {
     void rejectsThreadCountOutsideBounds() {
         assertThrows(IllegalArgumentException.class, () -> new AdAggregator(0));
         assertThrows(IllegalArgumentException.class, () -> new AdAggregator(AdAggregator.MAX_THREADS + 1));
+        assertThrows(IllegalArgumentException.class, () -> new AdAggregator(1, ChunkAggregator.DEFAULT_BUFFER_SIZE, 0));
     }
 
     @Test
@@ -217,6 +230,47 @@ class AdAggregatorTest {
     }
 
     @Test
+    void reportsTheFirstMalformedRowInFileOrderWhateverTheThreadTiming() throws IOException {
+        // With 4 threads the first bad row sits at the end of chunk 0, while chunks 1-3 have bad rows near
+        // their start, so they usually fail first. The report must still be the first bad row in the file.
+        String good = "CMP001,2025-01-01,1,1,1,1\n";
+        StringBuilder csv = new StringBuilder(HEADER).append('\n');
+        long expectedOffset = -1;
+        for (int i = 0; i < 20_000; i++) {
+            boolean bad = i == 4_990 || i == 5_010 || i == 10_005 || i == 15_001;
+            if (i == 4_990) {
+                expectedOffset = csv.length();
+            }
+            csv.append(bad ? "CMP001,2025-01-01,x" + i + ",1,1,1\n" : good);
+        }
+        Path file = TestData.writeCsv(dir, csv.toString());
+
+        for (int run = 0; run < 20; run++) {
+            for (int threads : new int[] {2, 4, 16}) {
+                MalformedRowException e = assertThrows(MalformedRowException.class,
+                        () -> new AdAggregator(threads, 256).aggregate(file));
+                assertEquals(expectedOffset, e.byteOffset(), "threads=" + threads);
+                assertEquals("CMP001,2025-01-01,x4990,1,1,1", e.row());
+            }
+        }
+    }
+
+    @Test
+    void reportsAMalformedRowEvenWhenMergedTotalsAlsoOverflow() throws IOException {
+        // Chunks 0 and 1 overflow only when merged; chunk 2 ends with a malformed row. A local limit of 1
+        // makes workers drain constantly, so the overflow is usually seen before the malformed row.
+        String big = "CMP001,2025-01-01,999999999999999999,1,1,1\nCMP002,2025-01-01,1,1,1,1\n";
+        String csv = HEADER + "\n" + big.repeat(12) + "CMP003,2025-01-01,1,1,1,1\n".repeat(20) + "CMP003,bad,1,1,1,1\n";
+        Path file = TestData.writeCsv(dir, csv);
+
+        for (int run = 0; run < 20; run++) {
+            MalformedRowException e = assertThrows(MalformedRowException.class,
+                    () -> new AdAggregator(3, 256, 1).aggregate(file));
+            assertEquals("date must be in YYYY-MM-DD format", e.reason());
+        }
+    }
+
+    @Test
     void resultIsIdenticalRegardlessOfThreadCountAndBufferSize() throws IOException {
         Random random = new Random(42);
         StringBuilder csv = new StringBuilder(HEADER).append('\n');
@@ -231,11 +285,13 @@ class AdAggregatorTest {
         }
         Path file = TestData.writeCsv(dir, csv.toString());
 
-        AggregationResult reference = new AdAggregator(1).aggregate(file);
+        TestData.Snapshot reference = snapshot(new AdAggregator(1).aggregate(file));
         for (int threads : new int[] {2, 3, 7, 16}) {
             for (int bufferSize : new int[] {64, 1000, ChunkAggregator.DEFAULT_BUFFER_SIZE}) {
-                assertEquals(reference, new AdAggregator(threads, bufferSize).aggregate(file),
-                        "threads=" + threads + ", bufferSize=" + bufferSize);
+                for (int localLimit : new int[] {1, 5, AdAggregator.DEFAULT_LOCAL_CAMPAIGN_LIMIT}) {
+                    assertEquals(reference, snapshot(new AdAggregator(threads, bufferSize, localLimit).aggregate(file)),
+                            "threads=" + threads + ", bufferSize=" + bufferSize + ", localLimit=" + localLimit);
+                }
             }
         }
         assertEquals(20_000, reference.rowCount());
@@ -259,8 +315,13 @@ class AdAggregatorTest {
         assertEquals("header line exceeds 4096 bytes", e.reason());
     }
 
+    static List<String> blankHeadersAndRepeatedBom() {
+        String bom = "﻿";
+        return List.of("\n", "\r\n", bom, bom + "\n", bom + "\r\n", bom + bom + HEADER + "\n");
+    }
+
     @ParameterizedTest
-    @ValueSource(strings = {"\n", "\r\n", "﻿", "﻿\n", "﻿\r\n", "﻿﻿" + HEADER + "\n"})
+    @MethodSource("blankHeadersAndRepeatedBom")
     void rejectsBlankHeaderOrRepeatedBom(String csv) {
         MalformedRowException e = assertThrows(MalformedRowException.class, () -> aggregate(csv, 1));
 
@@ -281,22 +342,130 @@ class AdAggregatorTest {
     /**
      * Random files with varying line lengths, UTF-8 ids (including two whose hashes collide), CRLF, blank
      * lines and an optional final newline, compared with a simple reference implementation for many
-     * thread counts and buffer sizes, so chunk and buffer boundaries fall at every kind of position.
+     * thread counts, buffer sizes and local campaign limits, so chunk and buffer boundaries and drains
+     * into the shared table fall at every kind of position. The same bytes are also read as a stream,
+     * as a stream that returns a few bytes per read, and as a gzip file.
      */
     @ParameterizedTest
     @ValueSource(longs = {1, 2, 3, 4, 5})
     void matchesAnIndependentReferenceOnRandomFiles(long seed) throws IOException {
         SplittableRandom random = new SplittableRandom(seed);
         String csv = randomCsv(random, 3_000);
-        AggregationResult expected = referenceAggregate(csv);
+        TestData.Snapshot expected = referenceAggregate(csv);
         Path file = TestData.writeCsv(dir, csv);
+        byte[] bytes = csv.getBytes(StandardCharsets.UTF_8);
 
         for (int threads : new int[] {1, 2, 3, 7, 16}) {
             for (int bufferSize : new int[] {96, 257, 1000, ChunkAggregator.DEFAULT_BUFFER_SIZE}) {
-                assertEquals(expected, new AdAggregator(threads, bufferSize).aggregate(file),
-                        "seed=" + seed + ", threads=" + threads + ", bufferSize=" + bufferSize);
+                for (int localLimit : new int[] {1, 7, AdAggregator.DEFAULT_LOCAL_CAMPAIGN_LIMIT}) {
+                    assertEquals(expected, snapshot(new AdAggregator(threads, bufferSize, localLimit).aggregate(file)),
+                            "seed=" + seed + ", threads=" + threads + ", bufferSize=" + bufferSize + ", localLimit=" + localLimit);
+                }
             }
         }
+        for (int bufferSize : new int[] {96, 257, ChunkAggregator.DEFAULT_BUFFER_SIZE}) {
+            AdAggregator aggregator = new AdAggregator(4, bufferSize, 7);
+            assertEquals(expected, snapshot(aggregator.aggregate(new ByteArrayInputStream(bytes))), "stream, " + bufferSize);
+            assertEquals(expected, snapshot(aggregator.aggregate(new TrickleInputStream(bytes, random.nextLong()))),
+                    "trickle stream, " + bufferSize);
+        }
+        Path gzip = dir.resolve("input.csv.gz");
+        try (OutputStream out = new GZIPOutputStream(Files.newOutputStream(gzip))) {
+            out.write(bytes);
+        }
+        AggregationResult fromGzip = new AdAggregator(8).aggregate(gzip);
+        assertEquals(expected, snapshot(fromGzip), "gzip");
+        assertEquals(1, fromGzip.workers());
+    }
+
+    /** Returns 1 to 7 bytes per read call, so every refill and header read sees partial data. */
+    private static final class TrickleInputStream extends InputStream {
+        private final byte[] bytes;
+        private final SplittableRandom random;
+        private int position;
+
+        TrickleInputStream(byte[] bytes, long seed) {
+            this.bytes = bytes;
+            this.random = new SplittableRandom(seed);
+        }
+
+        @Override
+        public int read() {
+            return position < bytes.length ? bytes[position++] & 0xFF : -1;
+        }
+
+        @Override
+        public int read(byte[] target, int offset, int length) {
+            if (length == 0) {
+                return 0;
+            }
+            if (position == bytes.length) {
+                return -1;
+            }
+            int count = Math.min(Math.min(length, 1 + random.nextInt(7)), bytes.length - position);
+            System.arraycopy(bytes, position, target, offset, count);
+            position += count;
+            return count;
+        }
+    }
+
+    // --- sequential input: streams and gzip files ----------------------------------------------
+
+    @Test
+    void aggregatesAStreamWithTheSameResultAsTheFile() throws IOException {
+        AggregationResult fromStream = new AdAggregator(4).aggregate(
+                new ByteArrayInputStream(TestData.README_EXAMPLE.getBytes(StandardCharsets.UTF_8)));
+
+        assertEquals(snapshot(aggregate(TestData.README_EXAMPLE, 4)), snapshot(fromStream));
+        assertEquals(1, fromStream.workers());
+    }
+
+    @Test
+    void reportsStreamOffsetsFromTheStartOfTheStream() {
+        String csv = HEADER + "\nCMP001,2025-01-01,1,1,1,1\nCMP001,2025-01-01,x,1,1,1\n";
+
+        MalformedRowException e = assertThrows(MalformedRowException.class,
+                () -> new AdAggregator(1).aggregate(new ByteArrayInputStream(csv.getBytes(StandardCharsets.UTF_8))));
+
+        assertEquals(HEADER.length() + 1 + "CMP001,2025-01-01,1,1,1,1\n".length(), e.byteOffset());
+    }
+
+    @Test
+    void rejectsAnEmptyStreamAndAnOverlongHeaderInAStream() {
+        AdAggregator aggregator = new AdAggregator(1);
+
+        MalformedRowException empty = assertThrows(MalformedRowException.class,
+                () -> aggregator.aggregate(new ByteArrayInputStream(new byte[0])));
+        MalformedRowException overlong = assertThrows(MalformedRowException.class,
+                () -> aggregator.aggregate(new ByteArrayInputStream("x".repeat(5_000).getBytes(StandardCharsets.US_ASCII))));
+
+        assertTrue(empty.reason().startsWith("file is empty"), empty.reason());
+        assertEquals("header line exceeds 4096 bytes", overlong.reason());
+    }
+
+    @Test
+    void leavesTheStreamOpen() throws IOException {
+        boolean[] closed = {false};
+        InputStream stream = new ByteArrayInputStream(TestData.README_EXAMPLE.getBytes(StandardCharsets.UTF_8)) {
+            @Override
+            public void close() {
+                closed[0] = true;
+            }
+        };
+
+        new AdAggregator(1).aggregate(stream);
+
+        assertFalse(closed[0]);
+    }
+
+    @Test
+    void detectsGzipFilesByContentNotByName() throws IOException {
+        Path gzip = dir.resolve("no-extension");
+        try (OutputStream out = new GZIPOutputStream(Files.newOutputStream(gzip))) {
+            out.write(TestData.README_EXAMPLE.getBytes(StandardCharsets.UTF_8));
+        }
+
+        assertEquals(snapshot(aggregate(TestData.README_EXAMPLE, 1)), snapshot(new AdAggregator(4).aggregate(gzip)));
     }
 
     private static String randomCsv(SplittableRandom random, int rows) {
@@ -336,7 +505,7 @@ class AdAggregatorTest {
     }
 
     /** Straightforward String/BigDecimal implementation, sharing no code with the byte parser. */
-    private static AggregationResult referenceAggregate(String csv) {
+    private static TestData.Snapshot referenceAggregate(String csv) {
         String[] lines = csv.replaceFirst("^﻿", "").split("\n", -1);
         assertEquals(HEADER, lines[0]);
         Map<String, long[]> sums = new TreeMap<>();
@@ -356,7 +525,7 @@ class AdAggregatorTest {
         }
         List<CampaignTotals> campaigns = new ArrayList<>();
         sums.forEach((id, sum) -> campaigns.add(totals(id, sum[0], sum[1], sum[2], sum[3])));
-        return new AggregationResult(campaigns, rows);
+        return new TestData.Snapshot(campaigns, rows);
     }
 
     private AggregationResult aggregate(String csv, int threads) throws IOException {

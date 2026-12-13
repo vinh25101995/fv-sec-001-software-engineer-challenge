@@ -26,50 +26,70 @@ class RowParserTest {
         return text.getBytes(StandardCharsets.UTF_8);
     }
 
+    /** Receives the totals of every parser this test creates. */
+    private final SharedCampaignTable table = new SharedCampaignTable();
+
+    private RowParser newParser() {
+        return new RowParser(table, AdAggregator.DEFAULT_LOCAL_CAMPAIGN_LIMIT);
+    }
+
     /** Parses complete rows, each ending in '\n', and returns the parser. */
-    private static RowParser parseAll(String rows) {
+    private RowParser parseAll(String rows) {
         byte[] bytes = ascii(rows);
-        RowParser parser = new RowParser();
+        RowParser parser = newParser();
         int position = 0;
         while (position < bytes.length) {
-            position = parser.parseRow(bytes, position, bytes.length, position);
+            position = parser.parseRow(bytes, position, bytes.length, position, false);
             assertNotEquals(RowParser.INCOMPLETE, position);
         }
         return parser;
     }
 
-    private static MalformedRowException rejected(String row) {
+    private MalformedRowException rejected(String row) {
         return assertThrows(MalformedRowException.class, () -> parseAll(row + "\n"));
     }
 
-    private static Map<String, CampaignTotals> totalsOf(RowParser parser) {
+    /** Drains the parser into the shared table and returns the table's totals by campaign id. */
+    private Map<String, CampaignTotals> totalsOf(RowParser parser) {
+        parser.finish();
         Map<String, CampaignTotals> result = new TreeMap<>();
-        parser.totals().forEach((id, stats) -> result.put(id, stats.toTotals(id)));
+        table.totals().forEach(totals -> result.put(totals.campaignId(), totals));
         return result;
     }
 
     @Test
     void returnsIndexAfterNewlineAndCountsRow() {
         byte[] bytes = ascii("CMP001,2025-01-01,10,1,2.50,1\nCMP002");
-        RowParser parser = new RowParser();
+        RowParser parser = newParser();
 
-        int next = parser.parseRow(bytes, 0, bytes.length, 0);
+        int next = parser.parseRow(bytes, 0, bytes.length, 0, false);
 
         assertEquals(30, next);
         assertEquals(1, parser.rowCount());
-        assertEquals(RowParser.INCOMPLETE, parser.parseRow(bytes, next, bytes.length, next));
+        assertEquals(RowParser.INCOMPLETE, parser.parseRow(bytes, next, bytes.length, next, false));
         assertEquals(1, parser.rowCount());
     }
 
     @Test
-    void lastRowWithoutNewlineIsParsed() {
+    void lastRowWithoutNewlineIsParsedAtEndOfInput() {
         byte[] bytes = ascii("CMP001,2025-01-01,10,1,2.50,1");
-        RowParser parser = new RowParser();
+        RowParser parser = newParser();
 
-        parser.parseLastRow(bytes, 0, bytes.length, 0);
+        assertEquals(bytes.length, parser.parseRow(bytes, 0, bytes.length, 0, true));
 
-        Map<String, CampaignStats> totals = parser.totals();
-        assertEquals(TestData.totals("CMP001", 10, 1, 2_500_000, 1), totals.get("CMP001").toTotals("CMP001"));
+        assertEquals(Map.of("CMP001", totals("CMP001", 10, 1, 2_500_000, 1)), totalsOf(parser));
+    }
+
+    @Test
+    void truncatedLastRowIsRejectedOnlyAtEndOfInput() {
+        byte[] bytes = ascii("CMP001,2025-01-01,10,1,2.50");
+        RowParser parser = newParser();
+
+        assertEquals(RowParser.INCOMPLETE, parser.parseRow(bytes, 0, bytes.length, 0, false));
+        MalformedRowException e = assertThrows(MalformedRowException.class,
+                () -> parser.parseRow(bytes, 0, bytes.length, 0, true));
+
+        assertEquals("expected 6 fields but found 5", e.reason());
     }
 
     @Test
@@ -77,7 +97,7 @@ class RowParserTest {
         byte[] bytes = ascii("CMP001,2025-01-01,10,1,2.50,1,extra");
 
         MalformedRowException e = assertThrows(MalformedRowException.class,
-                () -> new RowParser().parseLastRow(bytes, 0, bytes.length, 77));
+                () -> newParser().parseRow(bytes, 0, bytes.length, 77, true));
 
         assertEquals("expected 6 fields but found more", e.reason());
         assertEquals(77, e.byteOffset());
@@ -87,23 +107,49 @@ class RowParserTest {
     @Test
     void lastRowThatIsOnlyACarriageReturnIsIgnored() {
         byte[] bytes = ascii("\r");
-        RowParser parser = new RowParser();
+        RowParser parser = newParser();
 
-        parser.parseLastRow(bytes, 0, bytes.length, 0);
+        assertEquals(1, parser.parseRow(bytes, 0, bytes.length, 0, true));
 
         assertEquals(0, parser.rowCount());
-        assertTrue(parser.totals().isEmpty());
+        assertTrue(totalsOf(parser).isEmpty());
+    }
+
+    @Test
+    void drainsIntoTheSharedTableWhenTheLocalLimitIsReachedAndAtFinish() {
+        RowParser parser = new RowParser(table, 2);
+        byte[] bytes = ascii("A,2025-01-01,1,1,1,1\nB,2025-01-01,1,1,1,1\nC,2025-01-01,1,1,1,1\n"
+                + "A,2025-01-01,1,1,1,1\nD,2025-01-01,1,1,1,1\nA,2025-01-01,1,1,1,1\n");
+        int position = 0;
+        int drainedBeforeFinish = 0;
+        while (position < bytes.length) {
+            position = parser.parseRow(bytes, position, bytes.length, position, false);
+            drainedBeforeFinish = Math.max(drainedBeforeFinish, table.size());
+        }
+
+        assertTrue(drainedBeforeFinish >= 2, "no early drain: " + drainedBeforeFinish);
+        assertEquals(Map.of(
+                "A", totals("A", 3, 3, 3_000_000, 3),
+                "B", totals("B", 1, 1, 1_000_000, 1),
+                "C", totals("C", 1, 1, 1_000_000, 1),
+                "D", totals("D", 1, 1, 1_000_000, 1)), totalsOf(parser));
+        assertEquals(6, parser.rowCount());
+    }
+
+    @Test
+    void rejectsLocalLimitBelowOne() {
+        assertThrows(IllegalArgumentException.class, () -> new RowParser(table, 0));
     }
 
     @Test
     void defersTooManyFieldsErrorUntilWholeLineIsBuffered() {
         byte[] partial = ascii("CMP001,2025-01-01,10,1,2.50,1,extra");
         byte[] whole = ascii("CMP001,2025-01-01,10,1,2.50,1,extra,more\r\n");
-        RowParser parser = new RowParser();
+        RowParser parser = newParser();
 
-        assertEquals(RowParser.INCOMPLETE, parser.parseRow(partial, 0, partial.length, 0));
+        assertEquals(RowParser.INCOMPLETE, parser.parseRow(partial, 0, partial.length, 0, false));
         MalformedRowException e = assertThrows(MalformedRowException.class,
-                () -> parser.parseRow(whole, 0, whole.length, 500));
+                () -> parser.parseRow(whole, 0, whole.length, 500, false));
 
         assertEquals("expected 6 fields but found more", e.reason());
         assertEquals(500, e.byteOffset());
@@ -214,13 +260,13 @@ class RowParserTest {
     @Test
     void doesNotAllocatePerRowForKnownNonAsciiCampaigns() {
         byte[] row = ascii("CMPé01,2025-01-01,10,1,2.50,1\n");
-        RowParser parser = new RowParser();
-        parser.parseRow(row, 0, row.length, 0);
+        RowParser parser = newParser();
+        parser.parseRow(row, 0, row.length, 0, false);
         com.sun.management.ThreadMXBean threads = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
 
         long before = threads.getCurrentThreadAllocatedBytes();
         for (int i = 0; i < 100_000; i++) {
-            parser.parseRow(row, 0, row.length, 0);
+            parser.parseRow(row, 0, row.length, 0, false);
         }
         long allocated = threads.getCurrentThreadAllocatedBytes() - before;
 

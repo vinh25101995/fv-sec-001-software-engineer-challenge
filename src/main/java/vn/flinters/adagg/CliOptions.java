@@ -5,16 +5,23 @@ import java.nio.file.Path;
 /**
  * Parsed command-line options.
  *
- * @param input     CSV file to aggregate
- * @param outputDir directory receiving top10_ctr.csv and top10_cpa.csv
+ * @param input     CSV file to aggregate (plain or gzip-compressed), or {@code -} for standard input
+ * @param outputDir directory receiving the reports
  * @param threads   number of worker threads, 1 to {@link AdAggregator#MAX_THREADS}
  */
-public record CliOptions(Path input, Path outputDir, int threads) {
+record CliOptions(Path input, Path outputDir, int threads) {
 
-    public static final String USAGE =
-            "Usage: java -jar ad-aggregator.jar --input <file.csv> --output <dir> [--threads <n>]";
+    static final String STDIN = "-";
 
-    public static CliOptions parse(String[] args) {
+    static final String USAGE =
+            "Usage: java -jar ad-aggregator.jar --input <file.csv | file.csv.gz | -> --output <dir> [--threads <n>]";
+
+    /** Whether the input is standard input ({@code --input -}), which is read sequentially. */
+    boolean inputIsStdin() {
+        return input.toString().equals(STDIN);
+    }
+
+    static CliOptions parse(String[] args) {
         Path input = null;
         Path output = null;
         int threads = Math.min(Runtime.getRuntime().availableProcessors(), AdAggregator.MAX_THREADS);

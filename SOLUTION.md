@@ -17,8 +17,9 @@ This document records every assumption the program makes about its input and out
 | `impressions`, `clicks`, `conversions` | Non-negative integers, digits only, at most 18 digits. No sign, decimal point or exponent. |
 | `spend` | A non-negative decimal: digits, then optionally `.` and **1 to 6** fraction digits (`12`, `12.3`, `12.34`, `0.000001`). Forms such as `.5`, `5.`, `-1`, `1e3`, or more than 6 decimals are rejected. |
 | Consistency between fields | Not enforced. For example, `clicks > impressions` is accepted, because the challenge does not define it as invalid. |
-| Totals | Every per-campaign total must fit in a signed 64-bit integer. Overflow is an error. When the overflow appears only while the per-thread totals are merged, no single row causes it, so that error message has no byte offset or row text. |
+| Totals | Every per-campaign total must fit in a signed 64-bit integer. Overflow is an error. When the overflow appears only while the per-thread totals are merged into the shared table, no single row causes it, so that error message has no byte offset or row text. All values are non-negative, so totals only grow and whether they overflow does not depend on the merge order. Merge overflow is reported only after every chunk has been parsed: if the file also has a malformed row, the malformed row is what gets reported. |
 | Line length | A data line must fit in the 128 KiB read buffer (real rows are about 40 bytes). The header must fit in 4 KiB. |
+| Source | A plain file is split into byte ranges and read in parallel. A **gzip** file, recognized by its first two bytes (`1F 8B`) whatever its name, and **standard input** (`--input -`) can't be split, so one thread reads them sequentially and `--threads` has no effect. In a gzip file, byte offsets in error messages count decompressed bytes. |
 
 ### Malformed input fails fast
 Any row that breaks the rules above stops the program with exit code `3`, and no output file is written. Skipping bad rows would silently change totals and rankings, so it could produce a wrong answer that looks right. The error message gives:
@@ -26,7 +27,9 @@ Any row that breaks the rules above stops the program with exit code `3`, and no
 - the **reason**;
 - the **row text**, cut at 200 characters.
 
-Exit codes: `0` success, `1` usage error or missing input file, `2` I/O error, `3` invalid input data.
+When several rows are malformed, the one reported is always the **first in the file**, whatever the thread count or timing. A worker's failure is reported only after every earlier chunk has finished cleanly, and the chunks after it are cancelled at once, since none of them can hold an earlier error.
+
+Exit codes: `0` success, `1` usage error or missing input file, `2` I/O error, `3` invalid input data, `4` internal failure. Code `4` covers a bug or a resource limit, such as `OutOfMemoryError`, so an unexpected failure is never reported as a usage error. The message and stack trace go to stderr, and nothing is written.
 
 ## 2. Precision: spend kept at 6 decimal places
 
@@ -40,7 +43,7 @@ Exit codes: `0` success, `1` usage error or missing input file, `2` I/O error, `
 | Topic | Decision |
 |-------|----------|
 | Files | `top10_ctr.csv` and `top10_cpa.csv` in the `--output` directory. The directory is created if missing, and existing files are replaced. Both reports are first written to temporary files in the output directory, and each is renamed into place (an atomic rename) only after **both** writes succeed. A failure while writing therefore leaves the old files untouched, and the temporary files are removed. One window remains: if the first rename succeeds and the second fails, for example because the target is locked by another program, the two files come from different runs. The program reports this as an I/O error (exit code 2). |
-| Threads | `--threads` accepts 1 to 64 and defaults to min(CPU count, 64). Each thread holds a 128 KiB heap buffer plus an equally sized NIO direct buffer, so the cap keeps the program within the recommended `-Xmx16m` and turns absurd values into a usage error instead of an OutOfMemoryError. |
+| Threads | `--threads` accepts 1 to 64 and defaults to min(CPU count, 64). Each thread holds a 128 KiB heap buffer plus an equally sized NIO direct buffer, so the cap keeps the program within the recommended `-Xmx16m` and turns absurd values into a usage error instead of an OutOfMemoryError. Gzip files and standard input always use one thread; the summary line prints the number actually used. |
 | Columns | `campaign_id,total_impressions,total_clicks,total_spend,total_conversions,CTR,CPA`, the order from the challenge. |
 | Formatting | `total_spend` with 2 decimals, `CTR` with 4 decimals, `CPA` with 2 decimals, as in the challenge examples. Rounding is **HALF_UP**, applied once to the exact value. Integer totals are printed in full, with no thousands separators. |
 | CTR | `total_clicks / total_impressions`. Campaigns with 0 impressions have no CTR and are left out of the CTR ranking. |
@@ -55,7 +58,10 @@ The challenge says "documented in the output file". That is read as this documen
 
 ## 4. Design rationale
 
-- **Parallel chunks over one file**: the data section is split into one byte range per CPU, and each boundary is moved forward to just after a `\n`. Each worker reads its range with positional `FileChannel` reads into a single reusable 128 KiB buffer.
+Timings in this section were measured on the development machine (AMD Ryzen 5 PRO 4650G, 6 cores and 12 threads, Windows 10, Corretto 21.0.5) while each choice was being made. They record why a choice was made and will not match other machines. For current numbers, run `benchmarks/run-benchmark.ps1`; its log records the commit and date it measured. `PerformanceTest` (opt-in, see the README) fails when single-thread parsing becomes much slower.
+
+- **Parallel chunks over one file**: the data section is split into one byte range per CPU, and each boundary is moved forward to just after a `\n`. Each worker opens its own `FileChannel` and reads its range into a single reusable 128 KiB buffer. Separate channels matter for cancellation: interrupting a thread that is reading a channel closes that channel, so with one shared channel, cancelling one worker would break all the others.
+- **Sequential sources**: gzip files and standard input go through the same `ChunkAggregator` and `RowParser`, reading a `ReadableByteChannel` to its end instead of a byte range, so they share every validation rule.
 - **Why 128 KiB and not larger**: profiling showed a 1 MiB buffer was no faster. A 1 MiB array also counts as a G1 "humongous" object, which takes up two whole heap regions, so 12 threads could not run in a 16 MB heap. On top of that, `FileChannel.read` into a heap buffer copies through a per-thread temporary direct buffer of the same size. Moving to 128 KiB cut the peak working set from 83–91 MB to 61–71 MB at the same speed.
 - **Byte-level parsing**: fields are parsed straight from the buffer bytes. No `String` and no per-row objects are created; a campaign id is copied only the first time it is seen, through a small open-addressing table keyed by bytes.
 - **Parser shaped for the JIT** (`RowParser`). Each choice was measured with JFR profiling, JIT and deoptimization logs, and prototypes compared on the full file:
@@ -64,11 +70,19 @@ The challenge says "documented in the output file". That is read as this documen
   - **Strict UTF-8 validation runs only when a campaign id is first seen.** Running it on every row allocated about 184 bytes per row for non-ASCII ids, through a new `CharsetDecoder` and its buffers. That made such data 23–50% slower and triggered constant GCs; `RowParserTest` now guards against this.
   - **Result:** about 190 ns per row became about 90 ns (single thread: ~5.1 s → 2.4 s). The 12-thread run went from about 1.1 s to 0.65–0.70 s. The C2 compiler's peak arena memory halved (~28 MB → ~14 MB), because it no longer compiles one huge on-stack-replacement unit.
   - **Ruled out:** false sharing between workers and load imbalance between chunks were both measured, and neither made a difference.
-- **Memory is O(campaigns)**: each worker holds one buffer plus one accumulator per campaign. Workers share nothing while scanning, so there are no locks, and their results are merged at the end. Memory does not grow with file size.
+- **One copy of the campaigns in memory**: memory does not grow with the number of rows, only with the number of distinct campaigns, and it holds those once.
+  - An earlier version gave each worker a full table of every campaign it saw, then copied the tables into a `HashMap<String, …>`, then into a list sorted by id. With a million campaigns that meant several copies: a synthetic file with 5 M rows and 993,317 campaigns needed `-Xmx1g` (957 MB peak heap, 7.1 s) and failed with `OutOfMemoryError` at `-Xmx256m`.
+  - Now each worker pre-aggregates in a private table of at most 4,096 campaigns (`AdAggregator.DEFAULT_LOCAL_CAMPAIGN_LIMIT`). When it is full, and at the end of the chunk, the worker drains it into one shared table (`SharedCampaignTable`). Entries new to the shared table are moved, not copied: the key bytes and the accumulator change owner.
+  - The shared table is split into 64 stripes by hash, each a `CampaignTable` with its own lock, so workers that drain at the same time rarely wait. With the real data (50 campaigns) each worker drains once, at the end, so the per-row path takes no lock.
+  - Ranking iterates the shared table lazily, building one `CampaignTotals` at a time. Nothing is sorted: `TopK` keeps only the 10 best candidates.
+  - The same synthetic file now runs in 2.1–2.2 s on 12 threads at `-Xmx256m`, with a 192 MB peak heap (about 190 bytes per campaign), and still completes at `-Xmx128m`, slowly, as the GC works hard.
 - **Recommended JVM options `-Xmx16m -XX:+UseSerialGC`**: the README recommends them and the Dockerfile sets them through `JDK_JAVA_OPTIONS`. They are JVM options rather than hard-coded, so operators can change them.
   - The live heap is a few MB.
   - G1 keeps about 50 MB of native bookkeeping even for a 16 MB heap; Serial GC needs about 0.1 MB.
   - With both options, committed memory is about 60 MB, against about 112 MB with G1 and about 352 MB with JVM defaults, at equal or better speed. See `benchmarks/benchmark.log`.
-- **Fail-fast in parallel**: the first worker that hits a malformed row fails; the rest are interrupted and the pool is shut down.
+- **Fail-fast in parallel, with a deterministic error**: a failed chunk cancels every later chunk at once, while the earlier chunks run to completion so that the reported row is the first malformed one in the file (see section 1). The pool is shut down either way.
+- **One definition of the file layout**: the `Column` enum lists the input columns in order. The expected header and every field position in `RowParser` come from it, and the error messages use its names. The `OutputReport` enum is the one list of reports: file name, selection and size. Reordering columns, or adding a report, is a change in one place.
+- **Deliberately not generalized**: the grouping key is `campaign_id` and the metrics are the four fixed `long` fields of `CampaignStats`. Grouping by another key, such as campaign and date, or adding a metric, still needs code in `RowParser` and `CampaignStats`. Making them configurable would add indirection to the per-row path for requirements the challenge does not have.
+- **Access levels**: a type is `public` only if a caller outside the package needs it to go from a file to the reports (`AdAggregator`, `AggregationResult`, `CampaignTotals`, `Rankings`, `CsvReportWriter`, `MalformedRowException`), plus the `Main` entry point. Everything else is package-private. The rule is written in `package-info.java`.
 - **Top-k with a bounded heap**: `TopK` wraps a `PriorityQueue` capped at k, with the *worst* retained element at the root. A candidate replaces the root only if it ranks better. That costs O(n log k) time and O(k) memory, instead of sorting all n campaigns.
 - **Exact ratio comparison**: comparators compare `a/b` with `c/d` as `a·d` against `c·b` using `BigInteger`, so rankings involve no division or rounding. `BigDecimal` is used only to format the output values.

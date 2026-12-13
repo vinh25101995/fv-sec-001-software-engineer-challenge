@@ -23,7 +23,7 @@ public final class Rankings {
     private Rankings() {
     }
 
-    public static List<CampaignTotals> topByCtr(List<CampaignTotals> campaigns, int k) {
+    public static List<CampaignTotals> topByCtr(Iterable<CampaignTotals> campaigns, int k) {
         TopK<CampaignTotals> top = new TopK<>(k, BY_CTR_DESC);
         for (CampaignTotals campaign : campaigns) {
             if (campaign.impressions() > 0) {
@@ -33,7 +33,7 @@ public final class Rankings {
         return top.toSortedList();
     }
 
-    public static List<CampaignTotals> topByCpa(List<CampaignTotals> campaigns, int k) {
+    public static List<CampaignTotals> topByCpa(Iterable<CampaignTotals> campaigns, int k) {
         TopK<CampaignTotals> top = new TopK<>(k, BY_CPA_ASC);
         for (CampaignTotals campaign : campaigns) {
             if (campaign.conversions() > 0) {

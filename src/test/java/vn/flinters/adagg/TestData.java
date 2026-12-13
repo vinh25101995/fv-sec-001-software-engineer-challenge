@@ -4,6 +4,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 
 final class TestData {
 
@@ -18,6 +21,25 @@ final class TestData {
             + "CMP002,2025-01-02,8500,150,31.00,5\n";
 
     private TestData() {
+    }
+
+    /** A comparable view of an aggregation: every campaign sorted by id, plus the row count. */
+    record Snapshot(List<CampaignTotals> campaigns, long rowCount) {
+    }
+
+    static Snapshot snapshot(AggregationResult result) {
+        return new Snapshot(sorted(result.campaigns()), result.rowCount());
+    }
+
+    static List<CampaignTotals> sorted(AggregationResult result) {
+        return sorted(result.campaigns());
+    }
+
+    static List<CampaignTotals> sorted(Iterable<CampaignTotals> campaigns) {
+        List<CampaignTotals> list = new ArrayList<>();
+        campaigns.forEach(list::add);
+        list.sort(Comparator.comparing(CampaignTotals::campaignId));
+        return list;
     }
 
     static Path writeCsv(Path dir, String content) throws IOException {
