@@ -5,11 +5,13 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Writes ranked campaigns as CSV. Spend and CPA use 2 decimals, CTR 4 decimals, rounded HALF_UP;
@@ -22,6 +24,8 @@ public final class CsvReportWriter {
 
     static final int MONEY_SCALE = 2;
     static final int CTR_SCALE = 4;
+
+    private static final int MAX_TEMPORARY_ATTEMPTS = 100;
 
     private CsvReportWriter() {
     }
@@ -39,8 +43,7 @@ public final class CsvReportWriter {
         List<Path> temporaries = new ArrayList<>(reports.size());
         try {
             for (Report report : reports) {
-                Path directory = report.target().toAbsolutePath().getParent();
-                Path temporary = Files.createTempFile(directory, report.target().getFileName() + ".", ".tmp");
+                Path temporary = createTemporaryNextTo(report.target());
                 temporaries.add(temporary);
                 write(temporary, report.campaigns());
             }
@@ -57,6 +60,29 @@ public final class CsvReportWriter {
                 }
             }
             throw e;
+        }
+    }
+
+    /**
+     * Creates an empty, uniquely named file in the target's directory. Unlike
+     * {@link Files#createTempFile}, which always makes files readable by the owner only (0600 on
+     * macOS and Linux) and so would hand that mode to the renamed report, the file gets the default
+     * permissions for new files (0666 minus the umask, usually 0644), like any other output. Creation
+     * fails if the name exists, even as a symbolic link, so a random name that is taken is just retried.
+     */
+    private static Path createTemporaryNextTo(Path target) throws IOException {
+        Path directory = target.toAbsolutePath().getParent();
+        String prefix = target.getFileName() + ".";
+        for (int attempt = 1; ; attempt++) {
+            Path candidate = directory.resolve(
+                    prefix + Long.toUnsignedString(ThreadLocalRandom.current().nextLong(), 36) + ".tmp");
+            try {
+                return Files.createFile(candidate);
+            } catch (FileAlreadyExistsException e) {
+                if (attempt == MAX_TEMPORARY_ATTEMPTS) {
+                    throw e;
+                }
+            }
         }
     }
 

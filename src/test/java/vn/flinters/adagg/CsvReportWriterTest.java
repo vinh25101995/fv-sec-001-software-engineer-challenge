@@ -3,11 +3,14 @@ package vn.flinters.adagg;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static vn.flinters.adagg.TestData.totals;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -49,6 +52,21 @@ class CsvReportWriterTest {
         assertEquals(CsvReportWriter.HEADER + "\nA,10,1,1.00,1,0.1000,1.00\n", Files.readString(first));
         assertEquals(CsvReportWriter.HEADER + "\n", Files.readString(second));
         assertEquals(Set.of("first.csv", "second.csv"), fileNames(dir));
+    }
+
+    /**
+     * On macOS and Linux the reports must get the same permissions as any new file (0666 minus the
+     * umask), not the owner-only 0600 that Files.createTempFile would pass on through the rename.
+     */
+    @Test
+    void reportsGetTheDefaultPermissionsForNewFiles(@TempDir Path dir) throws IOException {
+        assumeTrue(dir.getFileSystem().supportedFileAttributeViews().contains("posix"), "POSIX file system only");
+        Set<PosixFilePermission> expected = Files.getPosixFilePermissions(Files.createFile(dir.resolve("reference")));
+        Path report = dir.resolve("report.csv");
+
+        CsvReportWriter.writeAll(List.of(new CsvReportWriter.Report(report, List.of())));
+
+        assertEquals(PosixFilePermissions.toString(expected), PosixFilePermissions.toString(Files.getPosixFilePermissions(report)));
     }
 
     @Test
