@@ -1,0 +1,59 @@
+Date: 2026-12-13 12:11
+Machine: AMD Ryzen 5 PRO 4650G with Radeon Graphics, 12 logical CPUs, 15.4 GB RAM
+Java: openjdk version "21.0.5" 2024-10-15 LTS
+Input: ad_data.csv (1043304870 bytes)
+
+[recommended (-Xmx16m -XX:+UseSerialGC), all cores] exit=0, process wall time=0.79 s, OS peak working set=53.2 MB, peak private (committed) bytes=60.9 MB
+    Processed 26,843,544 rows for 50 campaigns in 0.65 s (threads: 12)
+    Wrote results\top10_ctr.csv
+    Wrote results\top10_cpa.csv
+    Peak JVM heap used: 5.0 MB
+[recommended (-Xmx16m -XX:+UseSerialGC), all cores] exit=0, process wall time=0.83 s, OS peak working set=52.8 MB, peak private (committed) bytes=60.8 MB
+    Processed 26,843,544 rows for 50 campaigns in 0.70 s (threads: 12)
+    Wrote results\top10_ctr.csv
+    Wrote results\top10_cpa.csv
+    Peak JVM heap used: 5.0 MB
+[recommended (-Xmx16m -XX:+UseSerialGC), all cores] exit=0, process wall time=0.81 s, OS peak working set=50.8 MB, peak private (committed) bytes=59.9 MB
+    Processed 26,843,544 rows for 50 campaigns in 0.68 s (threads: 12)
+    Wrote results\top10_ctr.csv
+    Wrote results\top10_cpa.csv
+    Peak JVM heap used: 5.0 MB
+[-Xmx16m with default G1, all cores] exit=0, process wall time=0.93 s, OS peak working set=53.5 MB, peak private (committed) bytes=114.0 MB
+    Processed 26,843,544 rows for 50 campaigns in 0.78 s (threads: 12)
+    Wrote results\top10_ctr.csv
+    Wrote results\top10_cpa.csv
+    Peak JVM heap used: 6.0 MB
+[-Xmx16m with default G1, all cores] exit=0, process wall time=0.82 s, OS peak working set=50.4 MB, peak private (committed) bytes=110.6 MB
+    Processed 26,843,544 rows for 50 campaigns in 0.70 s (threads: 12)
+    Wrote results\top10_ctr.csv
+    Wrote results\top10_cpa.csv
+    Peak JVM heap used: 6.0 MB
+[JVM defaults, all cores] exit=0, process wall time=0.92 s, OS peak working set=56.6 MB, peak private (committed) bytes=353.5 MB
+    Processed 26,843,544 rows for 50 campaigns in 0.78 s (threads: 12)
+    Wrote results\top10_ctr.csv
+    Wrote results\top10_cpa.csv
+    Peak JVM heap used: 10.0 MB
+[JVM defaults, all cores] exit=0, process wall time=0.90 s, OS peak working set=54.9 MB, peak private (committed) bytes=351.5 MB
+    Processed 26,843,544 rows for 50 campaigns in 0.77 s (threads: 12)
+    Wrote results\top10_ctr.csv
+    Wrote results\top10_cpa.csv
+    Peak JVM heap used: 10.0 MB
+[recommended, 4 threads] exit=0, process wall time=0.89 s, OS peak working set=53.3 MB, peak private (committed) bytes=59.1 MB
+    Processed 26,843,544 rows for 50 campaigns in 0.74 s (threads: 4)
+    Wrote results\top10_ctr.csv
+    Wrote results\top10_cpa.csv
+    Peak JVM heap used: 5.6 MB
+[recommended, 1 thread] exit=0, process wall time=2.54 s, OS peak working set=55.4 MB, peak private (committed) bytes=64.4 MB
+    Processed 26,843,544 rows for 50 campaigns in 2.38 s (threads: 1)
+    Wrote results\top10_ctr.csv
+    Wrote results\top10_cpa.csv
+    Peak JVM heap used: 4.1 MB
+
+Docker (image ad-aggregator: eclipse-temurin:21-jre, ENV JDK_JAVA_OPTIONS="-Xmx16m -XX:+UseSerialGC"; Docker Desktop 20.10, WSL2 VM with 6 CPUs / 2 GB RAM), 2026-12-13
+Flag check (java -XX:+PrintFlagsFinal): MaxHeapSize=16777216, UseSerialGC=true.
+Data copied into a named volume; 4 consecutive runs. The VM's 2 GB of RAM cannot always keep the 1 GB file in its page cache, so times vary with I/O:
+    Processed 26,843,544 rows for 50 campaigns in 4.77 s (threads: 6)
+    Processed 26,843,544 rows for 50 campaigns in 1.67 s (threads: 6)
+    Processed 26,843,544 rows for 50 campaigns in 3.41 s (threads: 6)
+    Processed 26,843,544 rows for 50 campaigns in 1.30 s (threads: 6)
+All Docker runs produced top10_ctr.csv / top10_cpa.csv identical to results/.
